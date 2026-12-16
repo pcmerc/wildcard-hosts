@@ -71,6 +71,10 @@ def open_text(path):
 
 
 def _records_from(obj):
+    if isinstance(obj, list):
+        for x in obj:
+            yield from _records_from(x)
+        return
     if not isinstance(obj, dict):
         return
     if "httpRequest" in obj:
@@ -112,23 +116,34 @@ def iter_records(paths, stats):
             log("[!] %s: %s" % (path, e))
             continue
         with fh:
-            for line in fh:
-                if ALB_LINE.match(line):
-                    rec = parse_alb(line)
-                    if rec:
-                        yield rec
-                    else:
-                        stats["unparsed_lines"] += 1
-                    continue
-                i = line.find("{")
-                while i != -1:
-                    try:
-                        obj, end = dec.raw_decode(line, i)
-                    except ValueError:
-                        stats["unparsed_lines"] += 1
-                        break
-                    yield from _records_from(obj)
-                    i = line.find("{", end)
+            text = fh.read()
+        # A whole-file JSON document, e.g. the multi-line output of the AWS CLI.
+        head = text.lstrip()[:1]
+        if head in ("{", "["):
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = None
+            if doc is not None:
+                yield from _records_from(doc)
+                continue
+        for line in text.splitlines():
+            if ALB_LINE.match(line):
+                rec = parse_alb(line)
+                if rec:
+                    yield rec
+                else:
+                    stats["unparsed_lines"] += 1
+                continue
+            i = line.find("{")
+            while i != -1:
+                try:
+                    obj, end = dec.raw_decode(line, i)
+                except ValueError:
+                    stats["unparsed_lines"] += 1
+                    break
+                yield from _records_from(obj)
+                i = line.find("{", end)
 
 
 def normalize_alb(r):
