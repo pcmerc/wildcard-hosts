@@ -90,3 +90,48 @@ Defender TI, DNSDB). They record names that resolvers have looked up and can
 list every name ever seen pointing at an address, so they are often an
 attacker's richest source; they need accounts and API keys, so check them by
 hand.
+
+# waf_postmortem.py
+
+Post-mortem report on login brute forcing from exported AWS WAF logs. Runs
+offline: download the log files from S3 (or a CloudWatch Logs export) and
+point the tool at them. No AWS access is needed.
+
+```bash
+python3 waf_postmortem.py path/to/waf-logs --out postmortem.md
+```
+
+```bash
+python3 waf_postmortem.py path/to/waf-logs --hosts-json hosts.json --asn-csv GeoLite2-ASN-Blocks-IPv4.csv --csv ips.csv --out postmortem.md
+```
+
+Accepts gzipped or plain files, one or several JSON records per line,
+CloudWatch export lines with a timestamp prefix, and CloudWatch subscription
+batches. Directories are read recursively.
+
+The Markdown report covers:
+
+- **Summary and timeline**: requests let through versus stopped, by hour or day.
+- **Rules that stopped requests**, including the rule inside a managed rule group.
+- **Targeted hosts**, and with `--hosts-json` (the output of
+  `wildcard_hosts.py DOMAIN --json hosts.json`) how each hostname can be found
+  from outside, so you can see whether attackers used certificate logs or
+  other public sources, or went straight to the IP address.
+- **Login attempts that got through**: login requests let through from
+  addresses that were later stopped, and how many came before the first block.
+- **Addresses never stopped**: many login requests and never blocked, either
+  real heavy users or attackers that stayed under every rule.
+- **Source addresses** with country, network owner (with `--asn-csv`, the free
+  MaxMind GeoLite2-ASN CSV files) and pattern: burst, low-and-slow or probe.
+- **Distributed campaigns**: one JA4/JA3 or User-Agent fingerprint across many
+  addresses, each sending only a few requests.
+- User agents, paths requested and WAF labels.
+
+Options: `--host REGEX` and `--since`/`--until` narrow the report to one
+portal or incident; `--login-re` sets which paths count as login requests;
+`--csv` writes one row per address; `--top` sets rows per table.
+
+WAF logs do not contain request bodies, so the usernames and passwords tried,
+and whether any login succeeded, are only visible in the portal's own logs.
+If the WAF logging filter keeps only blocked requests, the report says so: it
+then cannot show what got through.
