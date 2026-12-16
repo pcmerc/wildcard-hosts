@@ -67,8 +67,8 @@ def _records_from(obj):
         return
     if "httpRequest" in obj:
         yield obj
-    elif "logEvents" in obj:  # CloudWatch Logs subscription batch
-        for ev in obj.get("logEvents") or []:
+    elif "logEvents" in obj or "events" in obj:  # CloudWatch subscription batch / filter-log-events output
+        for ev in obj.get("logEvents") or obj.get("events") or []:
             try:
                 yield from _records_from(json.loads(ev.get("message", "")))
             except ValueError:

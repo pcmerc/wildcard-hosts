@@ -107,7 +107,7 @@ python3 waf_postmortem.py path/to/waf-logs --hosts-json hosts.json --asn-csv Geo
 
 Accepts gzipped or plain files, one or several JSON records per line,
 CloudWatch export lines with a timestamp prefix, and CloudWatch subscription
-batches. Directories are read recursively.
+batches, and the JSON output of `aws logs filter-log-events`. Directories are read recursively.
 
 The Markdown report covers:
 
