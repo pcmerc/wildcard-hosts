@@ -28,6 +28,9 @@ Active checks (opt-in; only use against systems you are authorised to test):
             random name); names on it are reported as tls:default-cert
   --vhost-scan  with --probe, try every candidate name against every known
             address to find names that are served but have no public DNS
+  --zone-checks  ask the domain's own name servers for a zone transfer, and
+            test whether DNSSEC denial records (NSEC) let the zone be walked;
+            either one, if possible, lists every name in the zone
 
 Standard library only. Python 3.8+.
 """
@@ -40,6 +43,7 @@ import re
 import secrets
 import socket
 import ssl
+import struct
 import sys
 import tempfile
 import time
@@ -242,6 +246,215 @@ def src_dns_records(f, dns):
                 f.add_text(d, "dns:" + t)
 
 
+# ---------------------------------------------------------------- authoritative DNS
+# Raw DNS to the zone's own name servers: zone transfer (AXFR) and NSEC walking.
+
+DNS_PORT = 53
+T_A, T_NS, T_CNAME, T_SOA, T_PTR, T_MX, T_TXT, T_SRV, T_NSEC, T_NSEC3, T_AXFR = \
+    1, 2, 5, 6, 12, 15, 16, 33, 47, 50, 252
+
+
+def _enc_name(name):
+    out = b""
+    for label in [l for l in name.rstrip(".").split(".") if l]:
+        b = label.encode("latin-1")
+        out += bytes([len(b)]) + b
+    return out + b"\0"
+
+
+def _dec_name(msg, off):
+    labels, end = [], None
+    for _ in range(255):
+        n = msg[off]
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = ((n & 0x3F) << 8) | msg[off + 1]
+            continue
+        off += 1
+        if n == 0:
+            break
+        labels.append(msg[off:off + n].decode("latin-1"))
+        off += n
+    return ".".join(labels).lower(), (end if end is not None else off)
+
+
+def _dns_msg(name, qtype, do=False):
+    qid = secrets.randbits(16)
+    msg = struct.pack(">HHHHHH", qid, 0, 1, 0, 0, 1 if do else 0)
+    msg += _enc_name(name) + struct.pack(">HH", qtype, 1)
+    if do:  # EDNS0 OPT record with the DNSSEC OK bit
+        msg += b"\0" + struct.pack(">HHIH", 41, 4096, 0x8000, 0)
+    return qid, msg
+
+
+def _parse(msg):
+    qid, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", msg[:12])
+    off = 12
+    for _ in range(qd):
+        off = _dec_name(msg, off)[1] + 4
+    sections = []
+    for count in (an, ns, ar):
+        recs = []
+        for _ in range(count):
+            name, off = _dec_name(msg, off)
+            t, _c, _ttl, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+            off += 10
+            recs.append((name, t, off, rdlen))
+            off += rdlen
+        sections.append(recs)
+    return {"id": qid, "rcode": flags & 0xF, "tc": bool(flags & 0x200), "aa": bool(flags & 0x400),
+            "an": sections[0], "ns": sections[1], "msg": msg}
+
+
+def _rdata_strings(msg, t, off, rdlen):
+    """Hostnames and text inside a record's data, for name extraction."""
+    try:
+        if t in (T_NS, T_CNAME, T_PTR, T_NSEC):
+            return [_dec_name(msg, off)[0]]
+        if t == T_MX:
+            return [_dec_name(msg, off + 2)[0]]
+        if t == T_SRV:
+            return [_dec_name(msg, off + 6)[0]]
+        if t == T_SOA:  # primary server only; the second name is the admin's email
+            return [_dec_name(msg, off)[0]]
+        if t == T_TXT:
+            out, o = [], off
+            while o < off + rdlen:
+                out.append(msg[o + 1:o + 1 + msg[o]].decode("latin-1"))
+                o += 1 + msg[o]
+            return [" ".join(out)]
+    except (IndexError, UnicodeDecodeError):
+        pass
+    return []
+
+
+def _recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return b""
+        buf += chunk
+    return buf
+
+
+def _tcp_messages(server, name, qtype, do=False, timeout=10):
+    """Yield parsed responses for one query over TCP (AXFR spans several)."""
+    qid, q = _dns_msg(name, qtype, do)
+    with socket.create_connection((server, DNS_PORT), timeout=timeout) as sock:
+        sock.sendall(struct.pack(">H", len(q)) + q)
+        while True:
+            ln = _recv_exact(sock, 2)
+            if not ln:
+                return
+            data = _recv_exact(sock, struct.unpack(">H", ln)[0])
+            if not data:
+                return
+            m = _parse(data)
+            if m["id"] == qid:
+                yield m
+
+
+def auth_query(server, name, qtype, do=True, timeout=5):
+    qid, q = _dns_msg(name, qtype, do)
+    fam = socket.AF_INET6 if ":" in server else socket.AF_INET
+    with socket.socket(fam, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        for _ in range(3):
+            sock.sendto(q, (server, DNS_PORT))
+            try:
+                data = sock.recv(65535)
+            except socket.timeout:
+                continue
+            m = _parse(data)
+            if m["id"] != qid:
+                continue
+            if m["tc"]:
+                return next(_tcp_messages(server, name, qtype, do), None)
+            return m
+    return None
+
+
+def try_axfr(server, zone, f):
+    """Request a full zone transfer. Returns a one-line verdict."""
+    names, soas = set(), 0
+    try:
+        for m in _tcp_messages(server, zone, T_AXFR):
+            if m["rcode"]:
+                return "refused (DNS error code %d)" % m["rcode"]
+            if not m["an"]:
+                break
+            for name, t, off, rdlen in m["an"]:
+                soas += t == T_SOA
+                names.add(name)
+                f.add(name, "dns:zone-transfer")
+                for txt in _rdata_strings(m["msg"], t, off, rdlen):
+                    f.add_text(txt, "dns:zone-transfer")
+            if soas >= 2:
+                break
+    except (OSError, IndexError, struct.error) as e:
+        return "no transfer (%s)" % (type(e).__name__ if not str(e) else e)
+    if soas >= 2 or names:
+        return "TRANSFER ALLOWED: %d names in the zone" % len(names)
+    return "refused (connection closed with no data)"
+
+
+def check_nsec(server, zone, f, limit):
+    """Find how the zone proves a name does not exist, and walk NSEC if possible."""
+    probe_name = "%s.%s" % (secrets.token_hex(6), zone)
+    m = auth_query(server, probe_name, T_A)
+    if m is None:
+        return "no answer from %s" % server
+    kinds = {t for _, t, _, _ in m["ns"]}
+    if T_NSEC3 in kinds:
+        return ("NSEC3: names are hashed, so they cannot be read off directly; an attacker can "
+                "still collect the hashes and guess names offline")
+    if T_NSEC not in kinds:
+        return "not walkable: zone is unsigned (no DNSSEC denial records)"
+    for name, t, off, _ in m["ns"]:
+        if t == T_NSEC and (name == probe_name or _dec_name(m["msg"], off)[0].startswith("\x00")):
+            return ("not walkable: NSEC ranges are made up per query ('black lies', as used by "
+                    "Cloudflare and Route 53), so they reveal no real names")
+    cur, visited = zone, set()
+    for _ in range(limit):
+        visited.add(cur)
+        r = auth_query(server, cur, T_NSEC)
+        nxt = None
+        for name, t, off, rdlen in (r["an"] + r["ns"]) if r else []:
+            if t == T_NSEC and name == cur:
+                nxt = _dec_name(r["msg"], off)[0]
+        if nxt is None:
+            return "NSEC, but the walk stopped at %s after %d names" % (cur, len(visited))
+        if nxt.startswith("\x00.") or nxt.split(".")[0].startswith("\x00"):
+            return ("NSEC with synthesized minimal ranges ('black lies'): not walkable"
+                    if len(visited) == 1 else "NSEC walk stopped at synthesized range after %d names" % len(visited))
+        if nxt == zone or nxt in visited or not nxt.endswith(zone):
+            return "NSEC WALKABLE: walked the whole zone, %d names" % len(visited)
+        f.add(nxt, "dns:nsec-walk")
+        cur = nxt
+    return "NSEC WALKABLE: walk stopped at the limit of %d names" % limit
+
+
+def src_zone_checks(f, dns, results, limit):
+    servers = []
+    for t, ns in dns.query(f.domain, "NS"):
+        if t == "NS":
+            for ip in dns.resolve(ns)["ips"]:
+                servers.append((ns.lower(), ip))
+    if not servers:
+        results.append(("-", "-", "could not find the zone's name servers"))
+        return
+    for ns, ip in servers:
+        results.append((ns, ip, "zone transfer: " + try_axfr(ip, f.domain, f)))
+    for ns, ip in servers:
+        verdict = check_nsec(ip, f.domain, f, limit)
+        if not verdict.startswith("no answer"):
+            results.append((ns, ip, "DNSSEC denial: " + verdict))
+            return
+    results.append(("-", "-", "DNSSEC denial: no name server answered"))
+
+
 def detect_wildcard_dns(f, dns):
     answers = [dns.resolve("%s.%s" % (secrets.token_hex(8), f.domain)) for _ in range(2)]
     hit = [a for a in answers if a["ips"] or a["cnames"]]
@@ -375,6 +588,9 @@ def main():
     ap.add_argument("--probe", action="store_true", help="TLS/HTTP probe each resolved host")
     ap.add_argument("--vhost-scan", action="store_true",
                     help="with --probe: try all candidate names on all known addresses")
+    ap.add_argument("--zone-checks", action="store_true",
+                    help="try a zone transfer and NSEC walk against the domain's name servers")
+    ap.add_argument("--nsec-limit", type=int, default=5000, help="max names to walk (default %(default)s)")
     ap.add_argument("--ip", action="append", default=[], help="extra address to probe (repeatable)")
     ap.add_argument("--skip", default="", help="comma list of sources to skip: crtsh,certspotter,wayback,dns,ptr")
     ap.add_argument("--doh", default="https://cloudflare-dns.com/dns-query",
@@ -405,6 +621,9 @@ def main():
     run("dns", src_dns_records, dns)
     if args.web:
         run("web", src_web)
+    zone_results = []
+    if args.zone_checks:
+        run("zone-checks", src_zone_checks, dns, zone_results, args.nsec_limit)
 
     log("[*] wildcard DNS check ...")
     wild = detect_wildcard_dns(f, dns)
@@ -482,6 +701,7 @@ def main():
                    "probes": probes.get(h, [])} for h in sorted(f.hosts, key=lambda x: x.split(".")[::-1])],
         "vhost_scan_hits": hidden,
         "addresses": addresses,
+        "zone_checks": [{"nameserver": n, "ip": i, "result": r} for n, i, r in zone_results],
     }
     if args.json:
         out = json.dumps(result, indent=2)
@@ -498,6 +718,10 @@ def main():
         print("  " + n)
     for k, v in errors.items():
         print("  SOURCE FAILED %s: %s" % (k, v))
+    if zone_results:
+        print("Zone checks:")
+        for ns, ip, r in zone_results:
+            print("  %s (%s): %s" % (ns, ip, r))
     print("\n%d hostnames\n" % len(result["hosts"]))
     width = max([len(h["host"]) for h in result["hosts"]] + [8])
     print("%-*s  %-34s  %s" % (width, "HOSTNAME", "REVEALED BY", "RESOLVES TO"))

@@ -25,6 +25,8 @@ python3 wildcard_hosts.py epitel.com --web --brute --probe --json report.json
 | `ptr` | Reverse DNS of an address used by a known host returns the name. |
 | `web` (`--web`) | The public site's HTML or JavaScript mentions the name. |
 | `brute` (`--brute`) | The label is guessable: it is in the wordlist and resolves. |
+| `dns:zone-transfer` (`--zone-checks`) | A name server handed out a full copy of the zone. |
+| `dns:nsec-walk` (`--zone-checks`) | The zone is signed with plain NSEC, whose "next name" links let anyone list every name. |
 | `tls:default-cert` (`--probe`) | The certificate an address serves when no hostname, or an unknown one, is requested lists the name. |
 
 For hosts found in CT the report adds the issuer and the earliest date seen.
@@ -51,6 +53,12 @@ systems you are authorised to test.
 - `--vhost-scan` (with `--probe`) sends every candidate name to every known
   address and lists names that are answered differently from a random name.
   This finds hosts that are served but have no public DNS record.
+- `--zone-checks` asks each of the domain's name servers for a zone transfer,
+  then checks how the zone proves a name does not exist: unsigned, NSEC3
+  (hashed names, guessable offline), NSEC with made-up per-query ranges
+  (Cloudflare, Route 53: not walkable), or plain NSEC, which it walks
+  (`--nsec-limit`, default 5000 names). Needs outbound DNS (port 53, UDP and
+  TCP) to the name servers.
 - `--ip ADDR` adds an address to probe, for example an origin behind a CDN.
 
 `--doh URL` selects the DNS-over-HTTPS JSON endpoint; if it is unreachable,
@@ -63,7 +71,9 @@ Everything this tool does uses only public data and the domain's public
 addresses: no cloud account or internal access. That is the position of an
 attacker, and the report follows the steps one would take:
 
-1. **Collect names** from CT logs, archives, DNS and the site itself. A
+1. **Collect names** from CT logs, archives, DNS and the site itself, and try
+   the two ways to get the whole zone at once: a zone transfer, or walking
+   NSEC records. A
    certificate issued for one hostname (for example by ACM for a load balancer)
    publishes that name for good, whatever wildcard is also in use.
 2. **Fingerprint the front end.** The CT issuer and the `Server` header
@@ -74,3 +84,9 @@ attacker, and the report follows the steps one would take:
 4. **Compare a real name with a random one** on the same address. If the
    answers differ, the server routes by hostname, and `--vhost-scan` can then
    find further names it serves that have no public DNS record.
+
+Not covered: passive DNS databases (SecurityTrails, VirusTotal, Microsoft
+Defender TI, DNSDB). They record names that resolvers have looked up and can
+list every name ever seen pointing at an address, so they are often an
+attacker's richest source; they need accounts and API keys, so check them by
+hand.
