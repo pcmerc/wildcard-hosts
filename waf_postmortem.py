@@ -261,7 +261,8 @@ def load_hosts_json(path):
 
 class IpStats:
     __slots__ = ("n", "first", "last", "actions", "hosts", "countries", "uas", "minutes",
-                 "login", "passed_login_ts", "first_stop", "fps", "login_status")
+                 "login", "passed_login_ts", "first_stop", "fps", "login_status",
+                 "targets", "stop_rules")
 
     def __init__(self):
         self.n, self.first, self.last = 0, None, None
@@ -275,6 +276,8 @@ class IpStats:
         self.first_stop = None
         self.fps = collections.Counter()
         self.login_status = collections.Counter()  # portal status codes to login requests (ALB logs)
+        self.targets = collections.Counter()  # "METHOD host/path" of stopped requests
+        self.stop_rules = collections.Counter()
 
 
 class Report:
@@ -336,6 +339,8 @@ class Report:
         s.minutes[int(ts // 60)] += 1
         if not passed:
             s.first_stop = ts if s.first_stop is None else min(s.first_stop, ts)
+            s.targets["%s %s%s" % (r["method"], r["host"], r["uri"])] += 1
+            s.stop_rules[r["rule"]] += 1
         if login:
             s.login += 1
             if passed:
@@ -570,6 +575,28 @@ def render(rep, args, asn, hosts_db, stats):
                         for ip, c, n, s in sorted(rare, key=lambda x: x[2])[:top]]))
             w("")
 
+    w("## Most-blocked addresses")
+    w("")
+    w("Addresses with the most requests stopped by the WAF, what they were trying to reach, "
+      "and the rule that stopped them.")
+    w("")
+    blocked = sorted((kv for kv in rep.ips.items() if kv[1].first_stop is not None),
+                     key=lambda kv: -sum(kv[1].targets.values()))
+    if blocked:
+        many = lambda c: "; ".join("%s (%d)" % kv for kv in c.most_common(3)) + \
+            ("; +%d more" % (len(c) - 3) if len(c) > 3 else "")
+        rows = []
+        for ip, s in blocked[:top]:
+            a = asn.lookup(ip) if asn else None
+            rows.append([ip, sum(s.targets.values()), s.n, many(s.targets), many(s.stop_rules),
+                         s.countries.most_common(1)[0][0]] + (["AS%s %s" % a if a else "?"] if asn else []) +
+                        [fmt_ts(s.first), fmt_ts(s.last)])
+        w(md_table(["Address", "Blocked", "Total requests", "Targets (method host/path)", "Blocked by",
+                    "Country"] + (["Network owner"] if asn else []) + ["First", "Last"], rows))
+    else:
+        w("No address was blocked.")
+    w("")
+
     w("## Source addresses")
     w("")
     rows = []
@@ -588,6 +615,8 @@ def render(rep, args, asn, hosts_db, stats):
             "avg_per_min": round(avg, 2), "pattern": pat,
             "hosts": ";".join(h for h, _ in s.hosts.most_common(5)),
             "user_agent": s.uas.most_common(1)[0][0], "fingerprint": s.fps.most_common(1)[0][0],
+            "blocked_targets": ";".join("%s (%d)" % kv for kv in s.targets.most_common(5)),
+            "blocked_by": ";".join("%s (%d)" % kv for kv in s.stop_rules.most_common(3)),
         })
     ip_rows.sort(key=lambda r: -r["requests"])
     w("Patterns: " + ", ".join("%s %d" % kv for kv in pat_count.most_common()) +

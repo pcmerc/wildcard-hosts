@@ -122,6 +122,8 @@ The Markdown report covers:
   addresses that were later stopped, and how many came before the first block.
 - **Addresses never stopped**: many login requests and never blocked, either
   real heavy users or attackers that stayed under every rule.
+- **Most-blocked addresses**: the top addresses by blocked requests, with the
+  host and path each was trying to reach and the rule that blocked it.
 - **Source addresses** with country, network owner (with `--asn-csv`, the free
   MaxMind GeoLite2-ASN CSV files) and pattern: burst, low-and-slow or probe.
 - **Distributed campaigns**: one JA4/JA3 or User-Agent fingerprint across many
