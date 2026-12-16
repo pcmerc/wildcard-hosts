@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Post-mortem report on login brute forcing, from exported AWS WAF logs.
+"""Post-mortem report on login brute forcing, from exported AWS WAF and ALB logs.
 
 Reads AWS WAF (v2) log files offline: no AWS access needed. Accepts the files
 as delivered to S3 (directly or through Firehose), gzipped or not, one JSON
 record per line or several per line, CloudWatch Logs exports (timestamp prefix)
 and CloudWatch subscription batches ({"logEvents": [...]}). Pass files or
 directories; directories are read recursively.
+
+Also reads Application Load Balancer access logs (the space-separated .log.gz
+files the ALB writes to S3), detected line by line. ALB logs carry no WAF rule
+names, countries or TLS fingerprints, but add what WAF logs lack: the status
+code the portal itself returned to each login attempt, requests the WAF never
+evaluated, and requests let through because the WAF failed. Report WAF and
+ALB logs in separate runs: the same request appears in both.
 
 The report (Markdown) answers the post-mortem questions:
   - when it happened, and which WAF rules stopped it
@@ -33,6 +40,7 @@ import os
 import re
 import statistics
 import sys
+import urllib.parse
 
 PASSED = {"ALLOW", "COUNT"}  # actions that let the request reach the portal
 DEFAULT_LOGIN_RE = r"login|logon|signin|sign-in|auth|token|session|account|password"
@@ -80,6 +88,20 @@ def _records_from(obj):
             pass
 
 
+ALB_LINE = re.compile(r"^(?:https?|h2|grpcs|wss?) \d{4}-\d\d-\d\dT")
+ALB_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|(\S+)')
+
+
+def parse_alb(line):
+    """One ALB access log line -> dict of the fields used here, or None."""
+    t = [m.group(1) if m.group(1) is not None else m.group(2) for m in ALB_TOKEN.finditer(line)]
+    if len(t) < 23:
+        return None
+    return {"_alb": True, "time": t[1], "client": t[3], "target": t[4], "elb_status": t[8],
+            "target_status": t[9], "request": t[12], "user_agent": t[13], "domain_name": t[18],
+            "actions": t[22]}
+
+
 def iter_records(paths, stats):
     dec = json.JSONDecoder()
     for path in iter_files(paths):
@@ -91,6 +113,13 @@ def iter_records(paths, stats):
             continue
         with fh:
             for line in fh:
+                if ALB_LINE.match(line):
+                    rec = parse_alb(line)
+                    if rec:
+                        yield rec
+                    else:
+                        stats["unparsed_lines"] += 1
+                    continue
                 i = line.find("{")
                 while i != -1:
                     try:
@@ -102,7 +131,42 @@ def iter_records(paths, stats):
                     i = line.find("{", end)
 
 
+def normalize_alb(r):
+    d = datetime.datetime.fromisoformat(r["time"].rstrip("Z")[:26])
+    ts = d.replace(tzinfo=datetime.timezone.utc).timestamp()
+    parts = r["request"].split(" ")
+    method = parts[0] if len(parts) == 3 else "-"
+    url = urllib.parse.urlsplit(parts[1] if len(parts) == 3 else "")
+    host = r["domain_name"] if r["domain_name"] not in ("", "-") else (url.hostname or "")
+    actions = set(r["actions"].split(","))
+    waf_blocked = "waf" in actions and r["target"] == "-" and r["elb_status"] == "403"
+    ip = r["client"].rsplit(":", 1)[0].strip("[]") if ":" in r["client"] else r["client"]
+    ua = r["user_agent"] if r["user_agent"] not in ("", "-") else "(none)"
+    return {
+        "ts": ts,
+        "action": "BLOCK" if waf_blocked else "ALLOW",
+        "rule": "WAF (rule names are not in ALB logs)" if waf_blocked else "-",
+        "rule_type": "-",
+        "ip": ip,
+        "country": "-",
+        "host": host.lower() or "(no Host header)",
+        "method": method,
+        "uri": url.path or "-",
+        "ua": ua,
+        "ja4": None,
+        "ja3": None,
+        "labels": [],
+        "source": "ALB access log",
+        "kind": "alb",
+        "waf_seen": "waf" in actions or "waf-failed" in actions,
+        "waf_failed": "waf-failed" in actions,
+        "status": r["target_status"] if r["target_status"] not in ("", "-") else None,
+    }
+
+
 def normalize(r):
+    if r.get("_alb"):
+        return normalize_alb(r)
     h = r.get("httpRequest") or {}
     headers = {}
     for x in h.get("headers") or []:
@@ -128,7 +192,8 @@ def normalize(r):
         "ja4": r.get("ja4Fingerprint"),
         "ja3": r.get("ja3Fingerprint"),
         "labels": [l.get("name") for l in r.get("labels") or [] if l.get("name")],
-        "source": r.get("httpSourceName") or "-",
+        "source": "WAF log (%s)" % (r.get("httpSourceName") or "-"),
+        "kind": "waf",
     }
 
 
@@ -181,7 +246,7 @@ def load_hosts_json(path):
 
 class IpStats:
     __slots__ = ("n", "first", "last", "actions", "hosts", "countries", "uas", "minutes",
-                 "login", "passed_login_ts", "first_stop", "fps")
+                 "login", "passed_login_ts", "first_stop", "fps", "login_status")
 
     def __init__(self):
         self.n, self.first, self.last = 0, None, None
@@ -194,6 +259,7 @@ class IpStats:
         self.passed_login_ts = []
         self.first_stop = None
         self.fps = collections.Counter()
+        self.login_status = collections.Counter()  # portal status codes to login requests (ALB logs)
 
 
 class Report:
@@ -214,6 +280,9 @@ class Report:
         self.labels = collections.Counter()
         self.sources = collections.Counter()
         self.fp_ips = collections.defaultdict(collections.Counter)  # fingerprint -> ip -> n
+        self.kinds = collections.Counter()
+        self.no_waf = collections.Counter()  # host -> ALB requests the WAF never evaluated
+        self.waf_failed = collections.Counter()  # host -> ALB requests let through because the WAF failed
 
     def add(self, r):
         if self.host_filter and not self.host_filter.search(r["host"]):
@@ -232,6 +301,12 @@ class Report:
         self.uas[r["ua"]] += 1
         self.countries[r["country"]] += 1
         self.sources[r["source"]] += 1
+        self.kinds[r["kind"]] += 1
+        if r["kind"] == "alb":
+            if not r["waf_seen"]:
+                self.no_waf[r["host"]] += 1
+            if r["waf_failed"]:
+                self.waf_failed[r["host"]] += 1
         for l in r["labels"]:
             self.labels[l] += 1
 
@@ -250,6 +325,8 @@ class Report:
             s.login += 1
             if passed:
                 s.passed_login_ts.append(ts)
+                if r.get("status"):
+                    s.login_status[r["status"]] += 1
         fp = ("JA4 " + r["ja4"]) if r["ja4"] else ("JA3 " + r["ja3"]) if r["ja3"] else ("UA " + r["ua"][:120])
         s.fps[fp] += 1
         self.fp_ips[fp][ip] += 1
@@ -316,7 +393,8 @@ def render(rep, args, asn, hosts_db, stats):
     top = args.top
     L = []
     w = L.append
-    w("# WAF post-mortem: %s to %s" % (fmt_ts(rep.first), fmt_ts(rep.last)))
+    w("# %s post-mortem: %s to %s" % ("ALB" if not rep.kinds["waf"] else "WAF",
+                                      fmt_ts(rep.first), fmt_ts(rep.last)))
     w("")
     w("Generated %s from %d log files (%d records%s)." % (
         fmt_ts(datetime.datetime.now(datetime.timezone.utc).timestamp()), stats["files"], rep.n,
@@ -336,12 +414,16 @@ def render(rep, args, asn, hosts_db, stats):
         ["Login-path requests let through (includes real users)", passed_login],
         ["Distinct client addresses", len(rep.ips)],
         ["Addresses stopped at least once", len(attackers)],
-        ["Countries", len(rep.countries)],
+        ["Countries", len(rep.countries) if rep.kinds["waf"] else "not in ALB logs"],
         ["Targeted hosts", len(rep.hosts)],
         ["Log sources", ", ".join("%s (%d)" % kv for kv in rep.sources.most_common())],
     ]))
     w("")
-    if not any(k in PASSED for k in rep.actions):
+    if rep.kinds["waf"] and rep.kinds["alb"]:
+        w("> Both WAF and ALB records are in this run. Each request appears in both logs, so the "
+          "counts here are doubled; run the two kinds of logs separately.")
+        w("")
+    if rep.kinds["waf"] and not any(k in PASSED for k in rep.actions):
         w("> No ALLOW or COUNT records are present. The WAF logging filter probably keeps only "
           "blocked requests, so this report cannot show what got through before blocking started.")
         w("")
@@ -385,6 +467,24 @@ def render(rep, args, asn, hosts_db, stats):
           "each targeted hostname can be found from outside.")
         w("")
 
+    has_status = any(s.login_status for s in rep.ips.values())
+    resp = lambda s: ", ".join("%s x%d" % kv for kv in s.login_status.most_common(4))
+
+    if rep.kinds["alb"]:
+        w("## WAF coverage (ALB logs)")
+        w("")
+        w("Requests the load balancer forwarded without the WAF evaluating them (no WAF attached at "
+          "the time), and requests let through because the WAF failed and the load balancer fails open.")
+        w("")
+        hosts_cov = set(rep.no_waf) | set(rep.waf_failed)
+        if hosts_cov:
+            w(md_table(["Host", "Not evaluated by WAF", "WAF failed, let through"],
+                       [[h, rep.no_waf[h], rep.waf_failed[h]]
+                        for h in sorted(hosts_cov, key=lambda h: -(rep.no_waf[h] + rep.waf_failed[h]))[:top]]))
+        else:
+            w("None: the WAF evaluated every request.")
+        w("")
+
     w("## Login attempts that got through")
     w("")
     w("Login-path requests that the WAF let through, from addresses it stopped at some point. "
@@ -401,9 +501,10 @@ def render(rep, args, asn, hosts_db, stats):
         w("%d addresses, %d login requests let through, %d of them before the first block." % (
             len(leak), sum(x[1] for x in leak), sum(x[2] for x in leak)))
         w("")
-        w(md_table(["Address", "Let through", "Before first stop", "First stop", "Hosts"],
+        w(md_table(["Address", "Let through", "Before first stop", "First stop", "Hosts"]
+                   + (["Portal responses"] if has_status else []),
                    [[ip, n, b, fmt_ts(s.first_stop), ", ".join(h for h, _ in s.hosts.most_common(3))]
-                    for ip, n, b, s in leak[:top]]))
+                    + ([resp(s)] if has_status else []) for ip, n, b, s in leak[:top]]))
     else:
         w("None found.")
     w("")
@@ -416,13 +517,43 @@ def render(rep, args, asn, hosts_db, stats):
       "heavy users or attempts that stayed under every rule (check against the portal's own logs)." % args.min_login)
     w("")
     if quiet:
-        w(md_table(["Address", "Login requests", "Peak/min", "Pattern", "First", "Last", "Hosts", "User-Agent"],
+        w(md_table(["Address", "Login requests", "Peak/min", "Pattern", "First", "Last", "Hosts", "User-Agent"]
+                   + (["Portal responses"] if has_status else []),
                    [[ip, s.login, pattern(s)[1], pattern(s)[0], fmt_ts(s.first), fmt_ts(s.last),
                      ", ".join(h for h, _ in s.hosts.most_common(3)), s.uas.most_common(1)[0][0][:60]]
-                    for ip, s in quiet[:top]]))
+                    + ([resp(s)] if has_status else []) for ip, s in quiet[:top]]))
     else:
         w("None found.")
     w("")
+
+    if has_status:
+        w("## Portal responses to login attempts (ALB logs)")
+        w("")
+        w("Status codes the portal returned to login requests that reached it. A failed and a "
+          "successful login usually get different codes (for example 401 or 200 for a failure and "
+          "302 for a success), so a rare code among an attacker's responses is worth checking in "
+          "the portal's own logs.")
+        w("")
+        att, oth = collections.Counter(), collections.Counter()
+        for s in rep.ips.values():
+            (att if s.first_stop is not None or pattern(s)[0] in ("burst", "low-and-slow") else oth).update(s.login_status)
+        w(md_table(["Status", "From stopped or attacking addresses", "From other addresses"],
+                   [[c, att[c], oth[c]] for c in sorted(set(att) | set(oth))]))
+        w("")
+        rare = []
+        for ip, s in rep.ips.items():
+            if s.login >= args.min_login and len(s.login_status) > 1:
+                common = s.login_status.most_common(1)[0][0]
+                for code, n in s.login_status.items():
+                    if code != common and n <= max(2, s.login // 50):
+                        rare.append((ip, code, n, s))
+        if rare:
+            w("Addresses with %d+ login requests where a few got a different response from the rest:" % args.min_login)
+            w("")
+            w(md_table(["Address", "Rare status", "Times", "Usual status", "Hosts"],
+                       [[ip, c, n, s.login_status.most_common(1)[0][0], ", ".join(h for h, _ in s.hosts.most_common(3))]
+                        for ip, c, n, s in sorted(rare, key=lambda x: x[2])[:top]]))
+            w("")
 
     w("## Source addresses")
     w("")
@@ -521,12 +652,14 @@ def render(rep, args, asn, hosts_db, stats):
         w(md_table(["Label", "Requests"], [[l, n] for l, n in rep.labels.most_common(top)]))
         w("")
 
-    w("## Not visible in WAF logs")
+    w("## Not visible in these logs")
     w("")
+    if rep.kinds["alb"]:
+        w("- ALB logs: the WAF rule that blocked a request, client country and TLS fingerprints "
+          "(use WAF logs for those).")
     w("- Usernames and passwords tried: WAF does not log request bodies. Use the portal's own "
       "authentication logs to see which accounts were targeted and whether any login succeeded.")
-    w("- Requests that never reached the WAF, for example sent to an address directly rather than "
-      "through the load balancer.")
+    w("- Requests that never reached the load balancer, for example sent to a server's own address.")
     w("")
     return "\n".join(L), ip_rows
 

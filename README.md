@@ -93,7 +93,8 @@ hand.
 
 # waf_postmortem.py
 
-Post-mortem report on login brute forcing from exported AWS WAF logs. Runs
+Post-mortem report on login brute forcing from exported AWS WAF logs or
+Application Load Balancer (ALB) access logs. Runs
 offline: download the log files from S3 (or a CloudWatch Logs export) and
 point the tool at them. No AWS access is needed.
 
@@ -130,6 +131,41 @@ The Markdown report covers:
 Options: `--host REGEX` and `--since`/`--until` narrow the report to one
 portal or incident; `--login-re` sets which paths count as login requests;
 `--csv` writes one row per address; `--top` sets rows per table.
+
+## ALB access logs
+
+Point the tool at the ALB's access log files (the `.log.gz` files under
+`AWSLogs/<account-id>/elasticloadbalancing/<region>/YYYY/MM/DD/` in the
+bucket set in the load balancer's attributes); the format is detected line
+by line:
+
+```bash
+python3 waf_postmortem.py path/to/alb-logs --out alb-postmortem.md
+```
+
+ALB logs have no WAF rule names, countries or TLS fingerprints, so those
+parts of the report are blank or generic. They add three things WAF logs
+cannot show:
+
+- **Portal responses to login attempts**: the status code the portal
+  returned. Failed and successful logins usually get different codes, so the
+  report lists addresses where a few attempts got a different response from
+  the rest: candidates for a successful login, to check in the portal's logs.
+- **WAF coverage**: requests the WAF never evaluated (no WAF attached to that
+  load balancer at the time) and requests let through because the WAF failed.
+- History from before WAF logging was turned on, if ALB logging was on.
+
+Run WAF logs and ALB logs separately: each request appears in both, and the
+report warns if it sees both kinds in one run.
+
+To find whether ALB access logging is on and where it goes:
+
+```bash
+aws elbv2 describe-load-balancer-attributes --region us-west-2 --load-balancer-arn <ALB_ARN>
+```
+
+Look for `access_logs.s3.enabled`, `access_logs.s3.bucket` and
+`access_logs.s3.prefix`.
 
 WAF logs do not contain request bodies, so the usernames and passwords tried,
 and whether any login succeeded, are only visible in the portal's own logs.
