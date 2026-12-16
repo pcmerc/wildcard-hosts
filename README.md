@@ -25,6 +25,12 @@ python3 wildcard_hosts.py epitel.com --web --brute --probe --json report.json
 | `ptr` | Reverse DNS of an address used by a known host returns the name. |
 | `web` (`--web`) | The public site's HTML or JavaScript mentions the name. |
 | `brute` (`--brute`) | The label is guessable: it is in the wordlist and resolves. |
+| `tls:default-cert` (`--probe`) | The certificate an address serves when no hostname, or an unknown one, is requested lists the name. |
+
+For hosts found in CT the report adds the issuer and the earliest date seen.
+An issuer of Amazon means AWS Certificate Manager, which only serves through
+AWS front ends (ALB, CloudFront, API Gateway), so an outsider learns the
+hosting as well as the name.
 
 Hosts whose DNS answer is identical to that of a random label are marked
 `[wildcard DNS answer]`: the zone answers for any name, so resolving proves
@@ -50,3 +56,21 @@ systems you are authorised to test.
 `--doh URL` selects the DNS-over-HTTPS JSON endpoint; if it is unreachable,
 A/AAAA lookups fall back to the system resolver. `--skip crtsh,wayback,...`
 turns sources off.
+
+## What an outsider can learn
+
+Everything this tool does uses only public data and the domain's public
+addresses: no cloud account or internal access. That is the position of an
+attacker, and the report follows the steps one would take:
+
+1. **Collect names** from CT logs, archives, DNS and the site itself. A
+   certificate issued for one hostname (for example by ACM for a load balancer)
+   publishes that name for good, whatever wildcard is also in use.
+2. **Fingerprint the front end.** The CT issuer and the `Server` header
+   (`awselb/2.0` for an ALB) show what sits in front of each name.
+3. **Ask each address for its default certificate.** A TLS client that sends
+   no name, or an unknown one, gets the listener's default certificate; any
+   hostnames on it are revealed even if they were never in DNS.
+4. **Compare a real name with a random one** on the same address. If the
+   answers differ, the server routes by hostname, and `--vhost-scan` can then
+   find further names it serves that have no public DNS record.

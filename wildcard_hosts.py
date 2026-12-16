@@ -15,11 +15,17 @@ lookups through a public resolver):
   dns:cname-target           a CNAME inside the zone pointing at another name
   ptr                        reverse DNS of an address a known host resolves to
 
+Each CT-revealed host also gets the issuer and the earliest date it was seen,
+which tells an outsider what issued the certificate (e.g. Amazon = AWS
+Certificate Manager, so an ALB/CloudFront/API Gateway front end).
+
 Active checks (opt-in; only use against systems you are authorised to test):
   --web     fetch the public website and extract hostnames from HTML/JS
   --brute   resolve a wordlist of common labels (source: brute)
   --probe   TLS + HTTP request to each host: which certificate is served and
-            whether the server treats the name differently from a random one
+            whether the server treats the name differently from a random one.
+            Also asks each address for its default certificate (no SNI and a
+            random name); names on it are reported as tls:default-cert
   --vhost-scan  with --probe, try every candidate name against every known
             address to find names that are served but have no public DNS
 
@@ -35,6 +41,7 @@ import secrets
 import socket
 import ssl
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -81,16 +88,18 @@ class Findings:
     def __init__(self, domain):
         self.domain = domain
         self.hosts = {}  # host -> set(sources)
+        self.ct = {}  # host -> {"issuers": set, "first_seen": "YYYY-MM-DD"}
         self.wildcards = set()
         self.notes = []
         self.name_re = re.compile(
             r"(?<![a-z0-9.-])((?:\*\.)?(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9])?\.)*%s)(?![a-z0-9-])"
             % re.escape(domain), re.I)
 
-    def add(self, name, source):
+    def add(self, name, source, issuer=None, seen=None):
         name = name.strip().lower().rstrip(".")
         if name.startswith("*."):
-            self.wildcards.add(name)
+            if source.startswith("ct:"):
+                self.wildcards.add(name)
             name, source = name[2:], "ct:wildcard-base" if source.startswith("ct:") else source
             if name == self.domain:
                 return
@@ -99,6 +108,12 @@ class Findings:
         if not re.fullmatch(r"[a-z0-9_.-]+", name):
             return
         self.hosts.setdefault(name, set()).add(source)
+        if issuer or seen:
+            rec = self.ct.setdefault(name, {"issuers": set(), "first_seen": None})
+            if issuer:
+                rec["issuers"].add(issuer)
+            if seen and (rec["first_seen"] is None or seen < rec["first_seen"]):
+                rec["first_seen"] = seen
 
     def add_text(self, text, source):
         for m in self.name_re.finditer(text):
@@ -106,6 +121,12 @@ class Findings:
 
 
 # ---------------------------------------------------------------- CT logs
+
+def issuer_org(dn):
+    """'C=US, O=Amazon, CN=Amazon RSA 2048 M02' -> 'Amazon'."""
+    m = re.search(r"(?:^|,\s*)O=(\"[^\"]*\"|[^,]+)", dn or "") or re.search(r"CN=([^,]+)", dn or "")
+    return m.group(1).strip('" ') if m else None
+
 
 def src_crtsh(f):
     q = urllib.parse.quote("%." + f.domain)
@@ -120,7 +141,7 @@ def src_crtsh(f):
         else:
             explicit += 1
         for n in names:
-            f.add(n, "ct:crtsh")
+            f.add(n, "ct:crtsh", issuer_org(row.get("issuer_name")), (row.get("not_before") or "")[:10] or None)
     f.notes.append("crt.sh: %d log entries; %d spell out a hostname, %d are wildcard/apex only"
                    % (len(rows), explicit, wild_only))
 
@@ -129,13 +150,15 @@ def src_certspotter(f):
     after, total = "", 0
     for _ in range(50):
         url = ("https://api.certspotter.com/v1/issuances?domain=%s&include_subdomains=true"
-               "&expand=dns_names&after=%s" % (f.domain, after))
+               "&expand=dns_names&expand=issuer&after=%s" % (f.domain, after))
         rows = json.loads(fetch(url))
         if not rows:
             break
         for row in rows:
+            iss = row.get("issuer") or {}
+            org = issuer_org(iss.get("name")) or iss.get("friendly_name")
             for n in row.get("dns_names", []):
-                f.add(n, "ct:certspotter")
+                f.add(n, "ct:certspotter", org, (row.get("not_before") or "")[:10] or None)
         total += len(rows)
         after = rows[-1]["id"]
     f.notes.append("certspotter: %d issuances" % total)
@@ -249,8 +272,24 @@ def src_ptr(f, dns, ips, workers):
 
 # ---------------------------------------------------------------- TLS / HTTP probe
 
+def decode_der(der):
+    """Parse a certificate without verifying it (CPython helper; {} if unavailable)."""
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as fh:
+            fh.write(ssl.DER_cert_to_PEM_cert(der))
+        return ssl._ssl._test_decode_cert(fh.name)
+    except Exception:
+        return {}
+    finally:
+        try:
+            import os
+            os.unlink(fh.name)
+        except Exception:
+            pass
+
+
 def probe(ip, name, port=443, timeout=8):
-    """TLS handshake to ip with SNI=name, then GET / with Host: name."""
+    """TLS handshake to ip with SNI=name (None: no SNI), then GET / with Host: name."""
     out = {"ip": ip, "name": name}
     raw = None
     for verify in (True, False):
@@ -275,15 +314,21 @@ def probe(ip, name, port=443, timeout=8):
     with s:
         der = s.getpeercert(binary_form=True)
         out["cert_sha256"] = hashlib.sha256(der).hexdigest()[:16]
-        cert = s.getpeercert() or {}
-        sans = [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+        cert = s.getpeercert() or decode_der(der)
+        sans = [v.lower() for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+        org = [v for rdn in cert.get("issuer", ()) for k, v in rdn if k == "organizationName"]
+        if org:
+            out["cert_issuer"] = org[0]
+        if cert.get("notBefore"):
+            out["cert_not_before"] = cert["notBefore"]
         if sans:
             out["cert_sans"] = sans
-            out["cert_covers"] = ("exact" if name in sans else
-                                  "wildcard" if "*." + name.split(".", 1)[-1] in sans else "mismatch")
+            if name:
+                out["cert_covers"] = ("exact" if name in sans else
+                                      "wildcard" if "*." + name.split(".", 1)[-1] in sans else "mismatch")
         try:
             s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n"
-                       "Connection: close\r\n\r\n" % (name, UA)).encode())
+                       "Connection: close\r\n\r\n" % (name or ip, UA)).encode())
             buf = b""
             while len(buf) < 65536:
                 chunk = s.recv(8192)
@@ -309,7 +354,7 @@ def probe(ip, name, port=443, timeout=8):
 
 def signature(p):
     """What the server did, with the requested name factored out."""
-    norm = lambda v: (v or "").replace(p["name"], "{host}")
+    norm = lambda v: (v or "").replace(p["name"] or p["ip"], "{host}")
     return (p.get("error", "")[:20], p.get("cert_sha256"), p.get("status"),
             norm(p.get("location")), norm(p.get("title")), p.get("server"))
 
@@ -389,14 +434,31 @@ def main():
                 f.add(c, "dns:cname-target")
                 resolved[c] = dns.resolve(c)
 
-    probes, hidden = {}, []
+    probes, hidden, addresses = {}, [], {}
     if args.probe:
         targets = sorted(set(all_ips) | set(args.ip))
+
+        def baseline(ip):
+            return ip, {"no_sni": probe(ip, None),
+                        "random_name": probe(ip, "%s.%s" % (secrets.token_hex(8), domain))}
+
+        def baselines(ips):
+            with cf.ThreadPoolExecutor(args.workers) as ex:
+                addresses.update(ex.map(baseline, sorted(set(ips) - set(addresses))))
+
+        log("[*] default certificate on %d addresses ..." % len(targets))
+        baselines(targets)
+        before = set(f.hosts)
+        for a in addresses.values():
+            for p in a.values():
+                for n in p.get("cert_sans", []):
+                    f.add(n, "tls:default-cert")
+        resolved.update(resolve_many(dns, sorted(set(f.hosts) - before), args.workers))
         pairs = [(ip, n) for n, r in resolved.items() for ip in r["ips"][:2]]
         pairs += [(ip, n) for ip in args.ip for n in f.hosts]
+        baselines(ip for ip, _ in pairs)
+        base = {ip: a["random_name"] for ip, a in addresses.items()}
         log("[*] probing %d host/address pairs ..." % len(pairs))
-        base = {ip: probe(ip, "%s.%s" % (secrets.token_hex(8), domain)) for ip in
-                sorted({ip for ip, _ in pairs} | (set(targets) if args.vhost_scan else set()))}
         for p in run_probes(pairs, args.workers):
             p["same_as_random_name"] = signature(p) == signature(base[p["ip"]])
             probes.setdefault(p["name"], []).append(p)
@@ -415,8 +477,11 @@ def main():
         "notes": f.notes, "errors": errors,
         "hosts": [{"host": h, "sources": sorted(f.hosts[h]), **resolved.get(h, {}),
                    "matches_wildcard_dns": is_wildcard_answer(resolved.get(h, {"ips": [], "cnames": []}), wild),
+                   "ct": {"issuers": sorted(f.ct[h]["issuers"]), "first_seen": f.ct[h]["first_seen"]}
+                   if h in f.ct else None,
                    "probes": probes.get(h, [])} for h in sorted(f.hosts, key=lambda x: x.split(".")[::-1])],
         "vhost_scan_hits": hidden,
+        "addresses": addresses,
     }
     if args.json:
         out = json.dumps(result, indent=2)
@@ -441,14 +506,32 @@ def main():
         if h["matches_wildcard_dns"]:
             dest += "  [wildcard DNS answer]"
         print("%-*s  %-34s  %s" % (width, h["host"], ",".join(h["sources"]), dest))
+        if h["ct"]:
+            print("%*s    in CT logs: issued by %s, first seen %s" % (
+                width, "", ", ".join(h["ct"]["issuers"]) or "?", h["ct"]["first_seen"] or "?"))
         for p in h["probes"]:
             if "error" in p:
                 print("%*s    %s: %s" % (width, "", p["ip"], p["error"]))
                 continue
-            print("%*s    %s: cert %s (%s) HTTP %s %s%s" % (
-                width, "", p["ip"], p.get("cert_sha256"), p.get("cert_covers", "unverified chain"),
+            print("%*s    %s: cert %s %s (%s) HTTP %s %s%s" % (
+                width, "", p["ip"], p.get("cert_sha256"), p.get("cert_issuer", ""),
+                p.get("cert_covers", "no SAN read"),
                 p.get("status"), p.get("location") or p.get("title") or "",
                 "  [same response as a random name]" if p["same_as_random_name"] else ""))
+    if addresses:
+        print("\nWhat each address serves to someone who names no host, or a random one:")
+        for ip, a in sorted(addresses.items()):
+            for label, p in (("no SNI", a.get("no_sni")), ("random name", a.get("random_name"))):
+                if not p:
+                    continue
+                if "error" in p:
+                    print("  %-16s %-11s  %s" % (ip, label, p["error"]))
+                    continue
+                sans = p.get("cert_sans", [])
+                print("  %-16s %-11s  cert %s %s [%s] HTTP %s %s %s" % (
+                    ip, label, p.get("cert_sha256"), p.get("cert_issuer", ""),
+                    ", ".join(sans[:6]) + (" +%d" % (len(sans) - 6) if len(sans) > 6 else ""),
+                    p.get("status"), p.get("server", ""), p.get("location") or p.get("title") or ""))
     if hidden:
         print("\nNames an address answers differently from a random name (vhost scan):")
         for p in hidden:
